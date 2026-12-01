@@ -222,6 +222,7 @@ class AIRadioProvider(
                 state.task.cancel()
             self.mass.streams.set_boundary_mix_required(queue_id, self.instance_id, False)
         self._cancel_renders_ahead()
+        self._cleanup_cached_media()
         for handle in self._unregister_handles:
             handle()
         self._unregister_handles.clear()

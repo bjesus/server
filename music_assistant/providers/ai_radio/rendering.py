@@ -6,11 +6,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import tempfile
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from aiohttp import ClientTimeout
 from music_assistant_models.enums import (
     ContentType,
     PlaybackState,
@@ -104,6 +107,7 @@ class _CachedClipMedia:
     minted_at: float
     loudness: float | None
     verify_ssl: bool
+    is_temp_file: bool = False
 
 
 @dataclass(slots=True)
@@ -330,9 +334,10 @@ class AIRadioRenderMixin:
             duration,
             loudness,
             verify_ssl,
+            is_temp_file,
         ) = await self._mint_clip_media(queue_item, text, clip_id)
         media = _CachedClipMedia(
-            path, stream_type, audio_format, duration, now, loudness, verify_ssl
+            path, stream_type, audio_format, duration, now, loudness, verify_ssl, is_temp_file
         )
         # clips are minted per queue item, so without pruning the cache grows for as long as
         # the server runs. an entry past its window can never be served again anyway
@@ -341,10 +346,25 @@ class AIRadioRenderMixin:
             for key, entry in self._media_cache.items()
             if now - entry.minted_at >= CLIP_STREAMDETAILS_EXPIRATION
         ]:
-            del self._media_cache[expired_id]
+            self._unlink_temp(self._media_cache.pop(expired_id))
             self._post_plans.pop(expired_id, None)
+        if (previous := self._media_cache.get(clip_id)) is not None:
+            self._unlink_temp(previous)
         self._media_cache[clip_id] = media
         return media
+
+    @staticmethod
+    def _unlink_temp(entry: _CachedClipMedia) -> None:
+        if entry.is_temp_file:
+            with suppress(OSError):
+                Path(entry.path).unlink(missing_ok=True)
+
+    def _cleanup_cached_media(self) -> None:
+        """Delete any temporary files owned by cached clips."""
+        for entry in getattr(self, "_media_cache", {}).values():
+            self._unlink_temp(entry)
+        if hasattr(self, "_media_cache"):
+            self._media_cache.clear()
 
     def _remaining_media_lifetime(self, media: _CachedClipMedia) -> int:
         """Return the seconds the given minted media is still usable for."""
@@ -524,21 +544,31 @@ class AIRadioRenderMixin:
 
     async def _mint_clip_media(
         self, queue_item: QueueItem, text: str, clip_id: str
-    ) -> tuple[str, StreamType, AudioFormat, int | None, float | None, bool]:
+    ) -> tuple[str, StreamType, AudioFormat, int | None, float | None, bool, bool]:
         """Convert the script to playable audio via the configured TTS engine."""
         host = self._hosts.get(str(queue_item.extra_attributes.get(ATTR_HOST_ID) or "")) or {}
         engine_uid = str(host.get("tts_engine") or "") or None
         language = self._tts_language(str(host.get("language") or ""))
         options = host.get("options") or {}
         engine: TTSEngine | None = None
+        path = ""
+        is_temp_file = False
         try:
             engine = await self._get_tts_engine(engine_uid)
             path, stream_type, audio_format, verify_ssl = await self._render_tts_media(
                 text, engine, language, options
             )
+            if stream_type == StreamType.HTTP and path.startswith(("http://", "https://")):
+                # Download remote TTS audio (e.g. HA tts_proxy) once so ffmpeg never reconnects
+                # and restarts Range-less chunked streams from byte 0.
+                if local := await self._download_tts_clip(path, audio_format, verify_ssl):
+                    path, stream_type, is_temp_file = local, StreamType.LOCAL_FILE, True
             # the probe is the first fetch, so a failed render surfaces here and not in playback
             duration = await self._probe_duration(path, verify_ssl)
         except Exception as err:
+            if is_temp_file:
+                with suppress(OSError):
+                    Path(path).unlink(missing_ok=True)
             self.logger.warning("AI Radio clip %s failed TTS: %s", clip_id, err)
             # the default stands in for an unavailable host engine, so the pause names the engine
             # that resolved, or the configured one when none did
@@ -556,7 +586,33 @@ class AIRadioRenderMixin:
             if self._wanted_loudness(queue_item.queue_id) is not None
             else None
         )
-        return path, stream_type, audio_format, duration, loudness, verify_ssl
+        return path, stream_type, audio_format, duration, loudness, verify_ssl, is_temp_file
+
+    async def _download_tts_clip(
+        self, url: str, audio_format: AudioFormat, verify_ssl: bool
+    ) -> str | None:
+        """Download a remote TTS clip to a temp file, or return None without http_session."""
+        if (http_session := getattr(getattr(self, "mass", None), "http_session", None)) is None:
+            return None
+        ext = (
+            audio_format.content_type.value
+            if audio_format.content_type != ContentType.UNKNOWN
+            else "mp3"
+        )
+        async with http_session.get(
+            url, ssl=None if verify_ssl else False, timeout=ClientTimeout(total=60)
+        ) as response:
+            response.raise_for_status()
+            data = await response.read()
+
+        def _write_temp() -> str:
+            with tempfile.NamedTemporaryFile(
+                prefix="ai_radio_", suffix=f".{ext}", delete=False
+            ) as f:
+                f.write(data)
+                return f.name
+
+        return await asyncio.to_thread(_write_temp)
 
     async def _reference_loudness(
         self,

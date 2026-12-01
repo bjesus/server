@@ -2296,3 +2296,52 @@ async def test_the_timestamp_counts_real_seconds_across_a_clock_change(
     await asyncio.gather(*started.values())
 
     assert expected in renderer.llm_prompts[0]
+
+
+def _fake_http_session(payload: bytes) -> MagicMock:
+    response = MagicMock(read=AsyncMock(return_value=payload))
+    ctx = MagicMock(__aenter__=AsyncMock(return_value=response), __aexit__=AsyncMock())
+    return MagicMock(get=MagicMock(return_value=ctx))
+
+
+async def test_mint_clip_media_downloads_remote_tts_url_to_local_file() -> None:
+    """Remote HTTP TTS clips are downloaded to a local temp file before probing and streaming."""
+    renderer = _tts_renderer("https://example.test/api/tts_proxy/abc123.mp3")
+    probed: list[str] = []
+
+    async def fake_probe(path: str, _verify_ssl: bool = True) -> int | None:
+        probed.append(path)
+        assert Path(path).read_bytes() == b"fake-mp3-bytes"
+        return 12
+
+    cast("Any", renderer)._probe_duration = fake_probe
+    _attach_queue(renderer, [_clip_item("sess_001")])
+    cast("Any", renderer).mass.http_session = _fake_http_session(b"fake-mp3-bytes")
+
+    streamdetails = await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
+
+    assert streamdetails.stream_type == StreamType.LOCAL_FILE
+    assert probed == [streamdetails.path]
+    assert Path(streamdetails.path).exists()
+    renderer._cleanup_cached_media()
+    assert not Path(streamdetails.path).exists()
+
+
+async def test_mint_clip_media_cleans_up_temp_file_when_probe_fails() -> None:
+    """A downloaded temp file is deleted if probing the clip raises."""
+    renderer = _tts_renderer("https://example.test/api/tts_proxy/abc123.mp3")
+    probed: list[str] = []
+
+    async def failing_probe(path: str, _verify_ssl: bool = True) -> int | None:
+        probed.append(path)
+        raise InvalidDataError("corrupt mp3")
+
+    cast("Any", renderer)._probe_duration = failing_probe
+    _attach_queue(renderer, [_clip_item("sess_001")])
+    cast("Any", renderer).mass.http_session = _fake_http_session(b"bad-data")
+
+    with pytest.raises(MediaNotFoundError):
+        await renderer.get_stream_details("sess_001", MediaType.SOUND_EFFECT)
+
+    assert len(probed) == 1
+    assert not Path(probed[0]).exists()
